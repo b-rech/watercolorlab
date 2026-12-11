@@ -45,8 +45,9 @@ class ParticulateProcessor:
             trans_pattern='T',
             wl_range=None,
             plot_raw=False,
-            split_total_depig_blank=True,
-            custom_blanks=None):
+            split_total_depig_blank=False,
+            custom_blanks=None,
+            offset_by_blank='both'):
         """Compute total and depigmented particulate absorption.
 
         The method converts the input to decimal transmittance/reflectance,
@@ -99,6 +100,10 @@ class ParticulateProcessor:
             labels that can be converted to integers. Wavelengths must remain
             unique after normalization. This option requires
             ``split_total_depig_blank=False``.
+        offset_by_blank : {'transmittance', 'reflectance', 'both', None}, optional
+            Select which total curves receive the blank-boundary offset.
+            ``None`` disables this offset. The default is ``'both'``.
+            Depigmented curves are still aligned at ``wl_offset``.
 
         Returns
         -------
@@ -115,44 +120,65 @@ class ParticulateProcessor:
             If wavelengths, measurement pairings, blanks, filter dimensions,
             or other required inputs are invalid.
         """
+        
+        # Get the spectra object from the current instance
         spectra = self.spectra
 
         # A new computation invalidates results from any previous particulate
         # processing run, including when the new run fails validation.
-        for attribute in (
-                'absorbance_total', 'absorbance_depig',
-                'part_abs_total', 'part_abs_depig', 'part_abs_phyto'):
+        for attribute in ('absorbance_total', 'absorbance_depig',
+                          'part_abs_total', 'part_abs_depig', 'part_abs_phyto'):
             setattr(spectra, attribute, None)
 
+        if (offset_by_blank is not None
+                and (not isinstance(offset_by_blank, str)
+                     or offset_by_blank not in
+                     ('transmittance', 'reflectance', 'both'))):
+            raise ValueError(
+                'offset_by_blank must be "transmittance", "reflectance", '
+                '"both", or None.'
+            )
+
+        # Ensure that the raw spectral measurements are finite
         if not np.isfinite(spectra.raw_spectra.to_numpy()).all():
             raise ValueError(
                 'Raw spectral measurements contain NaN or infinite values.'
             )
 
+        # Validate the type of the measurement representation
         if percentual and type_measurement == 'absorbance':
             raise ValueError(
                 'percentual=True is only valid when type_measurement="tr".'
             )
 
+
         # Normalize the input representation first. The correction equations
-        # operate on decimal T/R values, regardless of how the instrument
+        # operate on absorbance values, regardless of how the instrument
         # exported the original data.
         if type_measurement == 'absorbance':
-            data = np.power(10, -spectra.raw_spectra.copy())
-        elif type_measurement == 'tr':
             data = spectra.raw_spectra.copy()
+        elif type_measurement == 'tr' and percentual:
+            data = -np.log10(spectra.raw_spectra.copy() / 100)
+        elif type_measurement == 'tr' and not percentual:
+            data = -np.log10(spectra.raw_spectra.copy())
         else:
             raise ValueError('type_measurement must be either "absorbance" or "tr"')
 
         # Restrict all subsequent calculations to the requested inclusive
         # wavelength interval while preserving the original column order.
         if wl_range is not None:
+    
+            # Ensure that the wavelength range is a sequence of exactly two elements
             if not isinstance(wl_range, (tuple, list, np.ndarray)) \
                     or len(wl_range) != 2:
                 raise ValueError(
                     'wl_range must contain exactly two wavelength values.'
                 )
+            
+            # Extract the lower and upper wavelength limits from the range
             wli, wlf = wl_range
+
+            # Validate that the wavelength limits are finite numeric values
             if any(
                     not isinstance(wavelength, (int, float, np.number))
                     or not np.isfinite(wavelength)
@@ -160,24 +186,30 @@ class ParticulateProcessor:
                 raise ValueError(
                     'wl_range values must be finite numeric wavelengths.'
                 )
+
+            # Validate that the lower wavelength limit is not greater than the upper
             if wli > wlf:
                 raise ValueError('wl_range must satisfy wli <= wlf.')
+            
+            # Validate that the requested wavelength limits exist in the available data
             if wli not in spectra.wls or wlf not in spectra.wls:
                 raise ValueError('wl_range values out of bounds.')
+            
+            # Select the wavelengths within the specified range from the data columns
             selected_wavelengths = [
                 wavelength for wavelength in data.columns
                 if wli <= wavelength <= wlf
             ]
+
+            # Raise an error if no wavelengths were selected within the specified range
             if not selected_wavelengths:
                 raise ValueError(
                     'wl_range does not contain any available wavelengths.'
                 )
+
+            # Subset the data to include only the selected wavelengths
             data = data.loc[:, selected_wavelengths]
 
-        # Percentage input must be converted before blank subtraction and
-        # division; otherwise every correction would be off by a factor of 100.
-        if percentual:
-            data /= 100
 
         # Keep the selected wavelengths available for validation of offsets,
         # custom blanks, and later tau calculations.
@@ -188,6 +220,8 @@ class ParticulateProcessor:
         required_metadata = {
             'id', 'rmode', 'is_blank', 'is_sample', 'is_total'
         }
+
+        # Check for missing required metadata columns in the raw data
         missing_metadata = required_metadata.difference(
             spectra.raw_data.columns)
         if missing_metadata:
@@ -196,27 +230,42 @@ class ParticulateProcessor:
                 f'{sorted(required_metadata)}. Missing: '
                 f'{sorted(missing_metadata)}.'
             )
+
+        # Extract boolean masks from the metadata
         fblank = spectra.is_blank.to_numpy()
         fsample = spectra.is_sample.to_numpy()
         ftotal = spectra.is_total.to_numpy()
+        
+        # Validate that sample data contains only finite values
         sample_data = data.loc[fsample]
         if not np.isfinite(sample_data.to_numpy()).all():
             raise ValueError(
                 'Sample measurements contain NaN or infinite values.'
             )
+
+        # Identify the relevant rows (sample and blank) for further processing
         relevant_rows = fsample | fblank
+        
+        # Extract unique rmode values from the relevant rows
         rmode_values = pd.Index(
             spectra.rmode.loc[relevant_rows].dropna().unique())
+        
+        # Normalize the trans_pattern for case-insensitive comparison
         trans_label = str(trans_pattern).casefold()
         trans_modes = [
             mode for mode in rmode_values
             if str(mode).casefold() == trans_label
         ]
+
+        # Ensure that exactly one transmittance mode is found
         if len(trans_modes) != 1:
             raise ValueError(
                 f'trans_pattern {trans_pattern!r} must match exactly one '
                 'mode in spectra.rmode, ignoring case.'
             )
+
+        
+        # Extract the transmittance mode
         trans_mode = trans_modes[0]
         reflectance_modes = [
             mode for mode in rmode_values
@@ -228,7 +277,11 @@ class ParticulateProcessor:
                 'reflectance pattern besides trans_pattern '
                 f'{trans_pattern!r}; found {reflectance_modes!r}.'
             )
+
+        # Extract the reflectance mode
         reflect_pattern = reflectance_modes[0]
+
+        # Create boolean masks for transmittance and reflectance rows
         ftrans = spectra.rmode.eq(trans_mode).to_numpy()
         frefl = spectra.rmode.eq(reflect_pattern).to_numpy()
 
@@ -291,27 +344,28 @@ class ParticulateProcessor:
             if custom_blank_data.isna().any().any():
                 raise ValueError(
                     'custom_blanks must contain only numeric measurements.')
-            if type_measurement == 'absorbance':
-                custom_blank_data = (-custom_blank_data).rpow(10)
-            if percentual:
-                custom_blank_data /= 100
+            if type_measurement == 'tr' and percentual:
+                custom_blank_data = -np.log10(custom_blank_data / 100)
+            elif type_measurement == 'tr' and not percentual:
+                custom_blank_data = -np.log10(custom_blank_data)
+
 
         # Extract the four required sample classes. Their original file keys
         # are temporary; the tables are aligned by parsed sample ID below.
-        trans_total_raw = data.loc[fsample & ftrans & ftotal].sort_index()
-        refl_total_raw = data.loc[fsample & frefl & ftotal].sort_index()
-        trans_depig_raw = data.loc[fsample & ftrans & ~ftotal].sort_index()
-        refl_depig_raw = data.loc[fsample & frefl & ~ftotal].sort_index()
+        odt_total_raw = data.loc[fsample & ftrans & ftotal].sort_index()
+        odr_total_raw = data.loc[fsample & frefl & ftotal].sort_index()
+        odt_depig_raw = data.loc[fsample & ftrans & ~ftotal].sort_index()
+        odr_depig_raw = data.loc[fsample & frefl & ~ftotal].sort_index()
 
         # Pair the four measurements by their parsed sample ID, not by their
         # current row position. Sorting the source keys is not sufficient:
         # one missing or differently ordered file would otherwise make a
         # measurement inherit another sample's correction and label.
         raw_curves = {
-            'transmittance total': trans_total_raw,
-            'reflectance total': refl_total_raw,
-            'transmittance depigmented': trans_depig_raw,
-            'reflectance depigmented': refl_depig_raw,
+            'transmittance total': odt_total_raw,
+            'reflectance total': odr_total_raw,
+            'transmittance depigmented': odt_depig_raw,
+            'reflectance depigmented': odr_depig_raw,
         }
         aligned_curves = {}
         for curve_name, curves in raw_curves.items():
@@ -342,7 +396,7 @@ class ParticulateProcessor:
                     f'reflectance; {curve_name} IDs do not match.'
                 )
 
-        (trans_total_raw, refl_total_raw, trans_depig_raw, refl_depig_raw) = (
+        (odt_total_raw, odr_total_raw, odt_depig_raw, odr_depig_raw) = (
             aligned_curves['transmittance total'],
             aligned_curves['reflectance total'],
             aligned_curves['transmittance depigmented'],
@@ -352,41 +406,41 @@ class ParticulateProcessor:
         # Calculate one reference curve for each measurement mode and
         # pigmentation class, either from custom blanks or from the dataset.
         if custom_blank_data is not None:
-            Tblank_total = custom_blank_data.loc[trans_pattern]
-            Rblank_total = custom_blank_data.loc[reflect_pattern]
-            Tblank_depig = Tblank_total.copy()
-            Rblank_depig = Rblank_total.copy()
+            odt_blank_total = custom_blank_data.loc[trans_pattern]
+            odr_blank_total = custom_blank_data.loc[reflect_pattern]
+            odt_blank_depig = odt_blank_total.copy()
+            odr_blank_depig = odr_blank_total.copy()
             print('Using custom blanks for transmittance and reflectance.')
         elif split_total_depig_blank:
-            Tblank_total = data.loc[fblank & ftrans & ftotal].mean()
-            Rblank_total = data.loc[fblank & frefl & ftotal].mean()
-            Tblank_depig = data.loc[fblank & ftrans & ~ftotal].mean()
-            Rblank_depig = data.loc[fblank & frefl & ~ftotal].mean()
+            odt_blank_total = data.loc[fblank & ftrans & ftotal].mean()
+            odr_blank_total = data.loc[fblank & frefl & ftotal].mean()
+            odt_blank_depig = data.loc[fblank & ftrans & ~ftotal].mean()
+            odr_blank_depig = data.loc[fblank & frefl & ~ftotal].mean()
             print('Using separate total and depigmented blanks from the dataset.')
         else:
-            Tblank_total = data.loc[fblank & ftrans].mean()
-            Rblank_total = data.loc[fblank & frefl].mean()
-            Tblank_depig = Tblank_total.copy()
-            Rblank_depig = Rblank_total.copy()
+            odt_blank_total = data.loc[fblank & ftrans].mean()
+            odr_blank_total = data.loc[fblank & frefl].mean()
+            odt_blank_depig = odt_blank_total.copy()
+            odr_blank_depig = odr_blank_total.copy()
             print('Using combined total and depigmented blanks from the dataset.')
 
         # If only one pigmentation class has a valid blank, reuse it for the
         # other class and make that fallback explicit to the caller.
-        if Tblank_total.isna().all() and not Tblank_depig.isna().all():
-            Tblank_total = Tblank_depig.copy()
+        if odt_blank_total.isna().all() and not odt_blank_depig.isna().all():
+            odt_blank_total = odt_blank_depig.copy()
             print('Warning: Transmittance blank total is missing; '
                   'using depigmented blank instead.')
-        elif Tblank_depig.isna().all() and not Tblank_total.isna().all():
-            Tblank_depig = Tblank_total.copy()
+        elif odt_blank_depig.isna().all() and not odt_blank_total.isna().all():
+            odt_blank_depig = odt_blank_total.copy()
             print('Warning: Transmittance blank depigmented is missing; '
                   'using total blank instead.')
 
-        if Rblank_total.isna().all() and not Rblank_depig.isna().all():
-            Rblank_total = Rblank_depig.copy()
+        if odr_blank_total.isna().all() and not odr_blank_depig.isna().all():
+            odr_blank_total = odr_blank_depig.copy()
             print('Warning: Reflectance blank total is missing; '
                   'using depigmented blank instead.')
-        elif Rblank_depig.isna().all() and not Rblank_total.isna().all():
-            Rblank_depig = Rblank_total.copy()
+        elif odr_blank_depig.isna().all() and not odr_blank_total.isna().all():
+            odr_blank_depig = odr_blank_total.copy()
             print('Warning: Reflectance blank depigmented is missing; '
                   'using total blank instead.')
 
@@ -395,10 +449,10 @@ class ParticulateProcessor:
         # Reject references containing any non-finite value before arithmetic can
         # propagate missing values into the particulate calculation.
         blank_curves = {
-            'transmittance total': Tblank_total,
-            'transmittance depigmented': Tblank_depig,
-            'reflectance total': Rblank_total,
-            'reflectance depigmented': Rblank_depig,
+            'transmittance total': odt_blank_total,
+            'transmittance depigmented': odt_blank_depig,
+            'reflectance total': odr_blank_total,
+            'reflectance depigmented': odr_blank_depig,
         }
         invalid_blanks = [
             name for name, curve in blank_curves.items()
@@ -417,46 +471,56 @@ class ParticulateProcessor:
 
         # Shift each total transmittance curve downward when it exceeds its
         # blank. A single per-sample offset is chosen from the largest excess.
-        trans_blank_offset = (trans_total_raw.sub(Tblank_total, axis=1)
-                              .max(axis=1)
-                              .clip(lower=0))
-        trans_total = trans_total_raw.sub(trans_blank_offset, axis=0)
+        if offset_by_blank in ('transmittance', 'both'):
+            trans_blank_offset = (odt_total_raw
+                                  .sub(odt_blank_total, axis=1)
+                                  .max(axis=1)
+                                  .clip(lower=0))
+            trans_total = odt_total_raw.sub(trans_blank_offset, axis=0)
+        else:
+            trans_total = odt_total_raw
 
         # Apply the same blank-boundary correction independently to total
         # reflectance curves.
-        refl_blank_offset = (refl_total_raw.sub(Rblank_total, axis=1)
-                             .max(axis=1)
-                             .clip(lower=0))
-        refl_total = refl_total_raw.sub(refl_blank_offset, axis=0)
+        if offset_by_blank in ('reflectance', 'both'):
+            refl_blank_offset = (odr_total_raw
+                                 .sub(odr_blank_total, axis=1)
+                                 .max(axis=1)
+                                 .clip(lower=0))
+            refl_total = odr_total_raw.sub(refl_blank_offset, axis=0)
+        else:
+            refl_total = odr_total_raw
+
 
         # Shift each depigmented curve so it equals its total counterpart at
         # the reference wavelength while preserving its spectral shape.
-        trans_offset = trans_depig_raw[wl_offset] - trans_total[wl_offset].to_numpy()
-        trans_depig = trans_depig_raw.sub(trans_offset, axis=0)
+        trans_offset = odt_depig_raw[wl_offset] - trans_total[wl_offset].to_numpy()
+        trans_depig = odt_depig_raw.sub(trans_offset, axis=0)
 
-        refl_offset = refl_depig_raw[wl_offset] - refl_total[wl_offset].to_numpy()
-        refl_depig = refl_depig_raw.sub(refl_offset, axis=0)
+        refl_offset = odr_depig_raw[wl_offset] - refl_total[wl_offset].to_numpy()
+        refl_depig = odr_depig_raw.sub(refl_offset, axis=0)
 
         # Diagnostic plotting receives already ID-aligned tables so displayed
         # curves cannot be labeled with another sample's metadata.
         if plot_raw:
             plot_ids = pd.Series(
-                trans_total_raw.index,
-                index=trans_total_raw.index,
+                odt_total_raw.index,
+                index=odt_total_raw.index,
                 name='id')
             plot_part_absorption_raw(
-                trans_total_raw, trans_depig_raw,
-                refl_total_raw, refl_depig_raw,
+                odt_total_raw, odt_depig_raw,
+                odr_total_raw, odr_depig_raw,
                 trans_total, trans_depig, refl_total, refl_depig,
-                Tblank_total, Tblank_depig, Rblank_total, Rblank_depig,
+                odt_blank_total, odt_blank_depig, odr_blank_total, odr_blank_depig,
                 plot_ids, trans_mode, reflect_pattern)
+
 
         # Normalize every corrected sample curve by its matching blank curve.
         # All four tables have identical sample-ID indexes at this point.
-        Tt = trans_total.div(Tblank_total, axis=1)
-        Td = trans_depig.div(Tblank_depig, axis=1)
-        Rt = refl_total.div(Rblank_total, axis=1)
-        Rd = refl_depig.div(Rblank_depig, axis=1)
+        Tt = np.power(10, odt_blank_total.sub(trans_total, axis=1))
+        Td = np.power(10, odt_blank_depig.sub(trans_depig, axis=1))
+        Rt = np.power(10, odr_blank_total.sub(refl_total, axis=1))
+        Rd = np.power(10, odr_blank_depig.sub(refl_depig, axis=1))
 
         normalized_curves = {
             'total transmittance': Tt,
@@ -464,18 +528,25 @@ class ParticulateProcessor:
             'total reflectance': Rt,
             'depigmented reflectance': Rd,
         }
-        depigmented_above_one = (Td > 1).sum().sum() + (Rd > 1).sum().sum()
-        if depigmented_above_one:
+        above_one = sum(
+            (curve > 1).sum().sum() for curve in normalized_curves.values())
+        if above_one:
             print(
                 'Warning: '
-                f'{depigmented_above_one} depigmented normalized '
+                f'{above_one} normalized '
                 'transmittance/reflectance values exceeded one and were '
                 'set to one.'
             )
+            Tt = Tt.clip(upper=1)
             Td = Td.clip(upper=1)
+            Rt = Rt.clip(upper=1)
             Rd = Rd.clip(upper=1)
-            normalized_curves['depigmented transmittance'] = Td
-            normalized_curves['depigmented reflectance'] = Rd
+            normalized_curves.update({
+                'total transmittance': Tt,
+                'depigmented transmittance': Td,
+                'total reflectance': Rt,
+                'depigmented reflectance': Rd,
+            })
 
         for curve_name, curve in normalized_curves.items():
             if not np.isfinite(curve.to_numpy()).all():
@@ -504,6 +575,10 @@ class ParticulateProcessor:
             tau_depig[(odts_depig <= .02) | (odts_depig >= .7)] = 1
         else:
             tau_total = tau_depig = 1
+
+        # Convert blanks to reflectance values
+        Rblank_total = np.power(10, -odr_blank_total)
+        Rblank_depig = np.power(10, -odr_blank_depig)
 
         # Apply the particulate T/R relationship separately to total and
         # depigmented measurements.
@@ -590,7 +665,7 @@ class ParticulateProcessor:
             if (volume <= 0).any() or (diameter <= 0).any():
                 raise ValueError(
                     'volume and diameter must be greater than zero.')
-            normalization = np.pi * diameter ** 2 / (4 * volume)
+            normalization = (np.pi * diameter ** 2) / (4 * volume)
         else:
             raise TypeError(
                 'vol_diameter must be a (volume, diameter) tuple or a '

@@ -171,6 +171,11 @@ the selected processing wavelengths.
 
 ## 6. Blank-boundary correction
 
+`offset_by_blank` selects which total curves are corrected: `"transmittance"`,
+`"reflectance"`, `"both"` (the default), or `None` for neither. For a mode
+that is not selected, its corrected total curve is the raw total curve. The
+reference-wavelength alignment of depigmented curves still applies.
+
 The total transmittance curve is shifted downward when it exceeds its
 transmittance blank. For sample $i$, the offset is:
 

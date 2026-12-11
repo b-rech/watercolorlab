@@ -26,5 +26,9 @@ spectra.particulate.compute_absorption(
 )
 ```
 
+The blank-boundary offset defaults to both measurement modes. Set
+`offset_by_blank` to `"transmittance"`, `"reflectance"`, or `None` to apply
+it to one mode or neither. Depigmented curves are still aligned at `wl_offset`.
+
 See the [particulate ATBD](../particulate_atbd.md) for the equations,
 corrections, quality-control rules, and output products.

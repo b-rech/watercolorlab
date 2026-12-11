@@ -6,16 +6,160 @@ Institution: INPE
 Created: 2026-03-12
 Python: 3.11+
 
-Dependencies: pandas, parse
+Dependencies: numpy, olefile, pandas, parse
 
-Public API: read_files
+Public API: read_files, read_spc_files
 '''
 
 # %% Dependencies
 
 from pathlib import Path
+import numpy as np
+import olefile
 import pandas as pd
 from parse import parse
+
+
+# %% Shimadzu SPC stream paths ---------------------------------------------------------
+
+_SPC_X_STREAM = (
+    'DataStorage1',
+    'DataSetGroup',
+    'DataSet1',
+    'DataSpectrumStorage',
+    'Data',
+    'X Data.1',
+)
+_SPC_Y_STREAM = (
+    'DataStorage1',
+    'DataSetGroup',
+    'DataSet1',
+    'DataSpectrumStorage',
+    'Data',
+    'Y Data.1',
+)
+
+
+def read_spc_files(path, output_path=None):
+    '''
+    Read Shimadzu SPC files stored in OLE compound documents.
+
+    Parameters
+    ----------
+    path : str or pathlib.Path
+        Directory containing ``.spc`` files. Files are read in sorted
+        case-insensitive filename order.
+
+    output_path : str or pathlib.Path, optional
+        If provided, save the returned table as a tab-separated text file.
+
+    Returns
+    -------
+    pandas.DataFrame
+        A table with increasing ``Wavelength`` values as its first column and
+        one column per SPC file, named from the file stem.
+
+    Raises
+    ------
+    FileNotFoundError
+        If ``path`` or ``output_path``'s parent does not exist.
+    NotADirectoryError
+        If ``path`` is not a directory.
+    ValueError
+        If no SPC files are found, an SPC file is malformed, file stems are
+        duplicated, or files do not use the same wavelength grid.
+    '''
+
+    # Validate the input directory before looking for measurement files.
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(f'Path does not exist: {path}')
+    if not path.is_dir():
+        raise NotADirectoryError(f'Expected a directory, got: {path}')
+
+    # Discover only SPC files and sort them for reproducible column ordering.
+    files = sorted(
+        (file_path for file_path in path.iterdir()
+         if file_path.is_file() and file_path.suffix.lower() == '.spc'),
+        key=lambda file_path: file_path.name.casefold(),
+    )
+    if not files:
+        raise ValueError(f'No .spc files were found in {path}')
+
+    # File stems become column names, so duplicate stems would be ambiguous.
+    names = [file_path.stem for file_path in files]
+    if len(names) != len(set(names)):
+        raise ValueError(
+            'SPC filenames must have unique stems to create DataFrame columns'
+        )
+
+    # Read each OLE document and collect its wavelength and intensity arrays.
+    curves = {}
+    wavelengths = None
+
+    for file_path in files:
+        # Shimadzu stores the X and Y arrays in separate OLE streams.
+        with olefile.OleFileIO(str(file_path)) as ole:
+            x_bytes = ole.openstream(list(_SPC_X_STREAM)).read()
+            y_bytes = ole.openstream(list(_SPC_Y_STREAM)).read()
+
+        # Each stream is expected to contain complete float64 values.
+        if len(x_bytes) % np.dtype(np.float64).itemsize:
+            raise ValueError(
+                f'X data in {file_path} is not a sequence of float64 values'
+            )
+        if len(y_bytes) % np.dtype(np.float64).itemsize:
+            raise ValueError(
+                f'Y data in {file_path} is not a sequence of float64 values'
+            )
+
+        # Decode the raw bytes and require paired X/Y measurements.
+        x = np.frombuffer(x_bytes, dtype=np.float64)
+        y = np.frombuffer(y_bytes, dtype=np.float64)
+        if x.size != y.size:
+            raise ValueError(
+                f'X and Y data lengths differ in {file_path}: '
+                f'{x.size} versus {y.size}'
+            )
+
+        # Remove invalid pairs while keeping wavelengths and intensities aligned.
+        n = x.size
+        valid = np.isfinite(x[:n]) & np.isfinite(y[:n])
+        x = x[:n][valid]
+        y = y[:n][valid]
+
+        # Normalize instrument output order while keeping each pair aligned.
+        order = np.argsort(x)
+        x = x[order]
+        y = y[order]
+
+        # All files must share one grid so their curves can form one table.
+        if x.size == 0:
+            raise ValueError(f'No finite spectral data found in {file_path}')
+        if wavelengths is None:
+            wavelengths = x
+        elif not np.array_equal(wavelengths, x):
+            raise ValueError(
+                f'Wavelength grid in {file_path} differs from the first file'
+            )
+
+        curves[file_path.stem] = y
+
+    # Put the common wavelength column before the individual spectra.
+    data = {'Wavelength': wavelengths}
+    data.update(curves)
+    result = pd.DataFrame(data)
+
+    if output_path is not None:
+        # Export only when requested; reading remains free of file side effects.
+        output_path = Path(output_path)
+        if not output_path.parent.exists():
+            raise FileNotFoundError(
+                f'Output directory does not exist: {output_path.parent}'
+            )
+        result.to_csv(output_path, index=False, sep='\t', decimal='.')
+
+    return result
 
 
 # %% Function to read files ------------------------------------------------------------
@@ -149,8 +293,8 @@ def read_files(path,
         # Iterate over files
         for file_path in path.iterdir():
 
-            # Skip .csv files
-            if file_path.suffix.lower() == '.csv':
+            # Skip files not in TXT format
+            if file_path.suffix.lower() != '.txt':
                 continue
 
             # Open and store
