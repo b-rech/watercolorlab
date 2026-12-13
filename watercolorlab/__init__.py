@@ -19,4 +19,5 @@ __all__ = [
     'read_spc_files',
 ]
 
-__version__ = '0.1.0'
+# Keep this package-level version synchronized with pyproject.toml.
+__version__ = '1.0.0'

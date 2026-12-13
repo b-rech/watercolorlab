@@ -39,22 +39,23 @@ class ParticulateProcessor:
     def compute_absorption(
             self,
             vol_diameter,
-            type_measurement='absorbance',
+            type_measurement='od',
             percentual=False,
             wl_offset=800,
             offset_by_blank='both',
-            use_tau=True,
+            use_tau=False,
             trans_pattern='T',
             wl_range=None,
             plot_raw=False,
             split_total_depig_blank=False,
-            custom_blanks=None):
+            custom_blanks=None
+            ):
         '''Compute total and depigmented particulate absorption.
 
-        The method converts the input to absorbances if necessary,
+        The method converts the input to optical depth (absorbance) if necessary,
         separates the four required sample measurement classes, applies blank
         and reference-wavelength corrections, optionally applies the tau
-        correction, and converts corrected absorbance to particulate
+        correction, and converts corrected optical depth to particulate
         absorption using the supplied filter dimensions. Normalized
         transmittance and reflectance values are not capped at one, allowing
         measurements above their blanks to pass through the calculations.
@@ -72,10 +73,10 @@ class ParticulateProcessor:
             finite and strictly positive.
         percentual : bool, optional
             If ``True``, divide input transmittance and reflectance values by
-            100 before processing. It is invalid for absorbance input.
-        type_measurement : {'absorbance', 'tr'}, optional
-            Representation of the raw spectral columns. ``'absorbance'``
-            converts values with ``10 ** -absorbance``; ``'tr'`` treats them
+            100 before processing. It is invalid for optical depth input.
+        type_measurement : {'od', 'tr'}, optional
+            Representation of the raw spectral columns. ``'od'``
+            converts values with ``10 ** -od``; ``'tr'`` treats them
             as transmittance/reflectance values already.
         wl_offset : int, list, tuple, optional
             Wavelength or inclusive ``(lower, upper)`` wavelength range used
@@ -155,23 +156,23 @@ class ParticulateProcessor:
             )
 
         # Validate the type of the measurement representation
-        if percentual and type_measurement == 'absorbance':
+        if percentual and type_measurement == 'od':
             raise ValueError(
                 'percentual=True is only valid when type_measurement="tr".'
             )
 
 
         # Normalize the input representation first. The correction equations
-        # operate on absorbance values, regardless of how the instrument
+        # operate on optical depth values, regardless of how the instrument
         # exported the original data.
-        if type_measurement == 'absorbance':
+        if type_measurement == 'od':
             data = spectra.raw_spectra.copy()
         elif type_measurement == 'tr' and percentual:
             data = -np.log10(spectra.raw_spectra.copy() / 100)
         elif type_measurement == 'tr' and not percentual:
             data = -np.log10(spectra.raw_spectra.copy())
         else:
-            raise ValueError('type_measurement must be either "absorbance" or "tr"')
+            raise ValueError('type_measurement must be either "od" or "tr"')
 
         # Restrict all subsequent calculations to the requested inclusive
         # wavelength interval while preserving the original column order.
@@ -238,6 +239,23 @@ class ParticulateProcessor:
                 f'{sorted(missing_metadata)}.'
             )
 
+        for column in ('is_blank', 'is_sample', 'is_total'):
+            # Boolean masks are used as NumPy positional selectors. Requiring
+            # an actual boolean dtype prevents integer strings or mixed values
+            # from being silently interpreted as different row classes.
+            values = spectra.raw_data[column]
+            if not pd.api.types.is_bool_dtype(values.dtype):
+                raise TypeError(
+                    f'Metadata column "{column}" must contain boolean values.'
+                )
+            if values.isna().any():
+                raise ValueError(
+                    f'Metadata column "{column}" cannot contain missing values.'
+                )
+
+        if spectra.raw_data['rmode'].isna().any():
+            raise ValueError('Metadata column "rmode" cannot contain missing values.')
+
         # Extract boolean masks from the metadata
         fblank = spectra.is_blank.to_numpy()
         fsample = spectra.is_sample.to_numpy()
@@ -293,7 +311,7 @@ class ParticulateProcessor:
 
         # Validate and normalize caller-supplied blanks before combining them
         # with dataset measurements. This keeps custom and automatic blank
-        # paths in the same absorbance representation.
+        # paths in the same optical depth representation.
         custom_blank_data = None
         if custom_blanks is not None:
             if split_total_depig_blank:
@@ -349,18 +367,24 @@ class ParticulateProcessor:
             ])
             custom_blank_data = custom_blank_data.apply(pd.to_numeric,
                                                         errors='coerce')
-            if custom_blank_data.isna().any().any():
+            # Numeric coercion must remove neither finite values nor infinite
+            # values invisibly. Reject both NaN and infinity before blank
+            # arithmetic can propagate invalid results into every wavelength.
+            if (custom_blank_data.isna().any().any()
+                    or not np.isfinite(custom_blank_data.to_numpy()).all()):
                 raise ValueError(
                     'custom_blanks must contain only numeric measurements.')
 
-            # Apply the appropriate transformation to the custom blank data based on
-            # the measurement type and whether it is percentual.
+            # Convert T/R custom blanks to the same optical-density
+            # representation used by the automatically selected blanks.
+            # Applying logarithms through DataFrame operations preserves row
+            # and wavelength alignment even for percentual T/R input.
             print('Note that custom blanks must be provided' +
                   ' in the same type_measurement.')
             if type_measurement == 'tr' and percentual:
-                custom_blank_data = -np.log10(custom_blank_data / 100)
+                custom_blank_data = custom_blank_data.div(100).apply(np.log10).mul(-1)
             elif type_measurement == 'tr' and not percentual:
-                custom_blank_data = -np.log10(custom_blank_data)
+                custom_blank_data = custom_blank_data.apply(np.log10).mul(-1)
 
 
         # Extract the four required measurement classes using the sample,
@@ -501,7 +525,7 @@ class ParticulateProcessor:
                 raise ValueError('wl_offset out of bounds.')
             offset_columns = pd.Index([wl_offset])
         elif isinstance(wl_offset, (list, tuple)) and len(wl_offset) == 2:
-            lower, upper = wl_offset
+            lower, upper = wl_offset # type: ignore
             if any(
                     not isinstance(wavelength, (int, float, np.number))
                     or isinstance(wavelength, (bool, np.bool_))
@@ -530,8 +554,8 @@ class ParticulateProcessor:
         if offset_by_blank in ('transmittance', 'both'):
             trans_blank_offset = (odt_filter_total_raw
                                   .sub(odt_blank_total, axis=1)
-                                  .max(axis=1)
-                                  .clip(lower=0))
+                                  .min(axis=1)
+                                  .clip(upper=0))
             odt_filter_total = odt_filter_total_raw.sub(trans_blank_offset, axis=0)
         else:
             odt_filter_total = odt_filter_total_raw
@@ -539,10 +563,13 @@ class ParticulateProcessor:
         # Apply the same blank-boundary correction independently to total
         # reflectance curves.
         if offset_by_blank in ('reflectance', 'both'):
+            # Apply the same documented maximum-positive-excess rule
+            # independently to reflectance, so the two measurement modes use
+            # identical boundary correction semantics.
             refl_blank_offset = (odr_filter_total_raw
                                  .sub(odr_blank_total, axis=1)
-                                 .max(axis=1)
-                                 .clip(lower=0))
+                                 .min(axis=1)
+                                 .clip(upper=0))
             odr_filter_total = odr_filter_total_raw.sub(refl_blank_offset, axis=0)
         else:
             odr_filter_total = odr_filter_total_raw
@@ -636,7 +663,7 @@ class ParticulateProcessor:
             # particulate T/R equations below.
             tau_total = tau_depig = 1
 
-        # Blank spectra are stored as absorbance; convert them back to
+        # Blank spectra are stored as optical depths; convert them back to
         # reflectance fractions for the particulate T/R equations.
         Rblank_total = np.power(10, -odr_blank_total)
         Rblank_depig = np.power(10, -odr_blank_depig)
@@ -674,7 +701,7 @@ class ParticulateProcessor:
             if negative_depig:
                 clipped_curves.append('depigmented')
             print(
-                'Warning: negative particulate absorbance values were '
+                'Warning: negative particulate absorptance values were '
                 f'clipped to zero for {", ".join(clipped_curves)} curves.'
             )
         absorptance_total = absorptance_total.clip(lower=0)
@@ -705,14 +732,17 @@ class ParticulateProcessor:
             volume, diameter = vol_diameter
             # Coerce both values together so non-numeric inputs are rejected
             # with a clear validation error before the geometry calculation.
-            dimensions = pd.to_numeric(
-                pd.Series([volume, diameter]),
-                errors='coerce')
-            if dimensions.isna().any() or not np.isfinite(
-                    dimensions.to_numpy(dtype=float)).all():
+            try:
+                dimension_values = np.asarray(
+                    [volume, diameter], dtype=float)
+            except (TypeError, ValueError, OverflowError):
                 raise ValueError(
                     'volume and diameter must be finite numeric values.')
-            volume, diameter = dimensions
+            if not np.isfinite(dimension_values).all():
+                raise ValueError(
+                    'volume and diameter must be finite numeric values.')
+            volume = float(dimension_values[0])
+            diameter = float(dimension_values[1])
             if volume <= 0 or diameter <= 0:
                 raise ValueError(
                     'volume and diameter must be greater than zero.')
@@ -735,17 +765,25 @@ class ParticulateProcessor:
                 raise ValueError(
                     'vol_diameter must have volume and diameter values for '
                     'every sample id.')
-            volume = pd.to_numeric(dimensions['volume'], errors='coerce')
-            diameter = pd.to_numeric(dimensions['diameter'], errors='coerce')
-            if (volume.isna().any() or diameter.isna().any()
-                    or not np.isfinite(volume.to_numpy(dtype=float)).all()
-                    or not np.isfinite(diameter.to_numpy(dtype=float)).all()):
+            try:
+                volume_values = np.asarray(
+                    dimensions['volume'], dtype=float)
+                diameter_values = np.asarray(
+                    dimensions['diameter'], dtype=float)
+            except (TypeError, ValueError, OverflowError):
                 raise ValueError(
                     'volume and diameter must be finite numeric values.')
-            if (volume <= 0).any() or (diameter <= 0).any():
+            if (not np.isfinite(volume_values).all()
+                    or not np.isfinite(diameter_values).all()):
+                raise ValueError(
+                    'volume and diameter must be finite numeric values.')
+            if (volume_values <= 0).any() or (diameter_values <= 0).any():
                 raise ValueError(
                     'volume and diameter must be greater than zero.')
-            normalization = (np.pi * diameter ** 2) / (4 * volume)
+            normalization = pd.Series(
+                (np.pi * diameter_values ** 2) / (4 * volume_values),
+                index=od_total.index,
+            )
         else:
             raise TypeError(
                 'vol_diameter must be a (volume, diameter) tuple or a '

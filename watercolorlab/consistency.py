@@ -111,7 +111,11 @@ class ConsistencyProcessor:
             raise ValueError(
                 'Consistency analysis requires unique raw_data index labels.'
             )
-        if (not isinstance(std_threshold, Real)
+        # Reject bool explicitly because bool is a subclass of numbers.Real
+        # and would otherwise be interpreted as threshold 1 or 0 without an
+        # input error. Scientific thresholds must be ordinary finite numbers.
+        if (isinstance(std_threshold, bool)
+            or not isinstance(std_threshold, Real)
             or not isfinite(std_threshold)):
             raise ValueError('std_threshold must be a finite non-negative number')
         if std_threshold < 0:
@@ -239,7 +243,10 @@ class ConsistencyProcessor:
             )
         suspicious_groups = []
         for label, group_data in grouped:
-            spread = group_data[wavelength_columns].std()
+            # Use the already-coerced, finite spectral table for the spread
+            # calculation. This keeps the standard-deviation input consistent
+            # with the earlier validation and avoids dtype-dependent behavior.
+            spread = spectral_data.loc[group_data.index].std()
             if spread.gt(std_threshold).any():
                 suspicious_groups.append((label, group_data))
 

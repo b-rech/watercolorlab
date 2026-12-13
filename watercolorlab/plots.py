@@ -61,7 +61,10 @@ def plot_part_absorption_raw(
     ]).drop_duplicates()
 
     for sample_id in sample_ids:
-        _, axes = plt.subplots(1, 2, figsize=(5.75, 3), dpi=200,
+        # Capture the Figure separately from its Axes. This is required for
+        # reliable cleanup because constrained-layout plots may use SubFigure
+        # objects internally, which are not valid arguments to plt.close.
+        figure, axes = plt.subplots(1, 2, figsize=(5.75, 3), dpi=200,
                                sharey=False, constrained_layout=True)
 
         raw_plot_curves = (
@@ -107,7 +110,7 @@ def plot_part_absorption_raw(
         axes[0].legend(fontsize=6, frameon=False)
         sns.despine()
         plt.show()
-        plt.close(axes[0].figure)
+        plt.close(figure)
 
 
 def plot_part_absorption_absorbance(
@@ -120,7 +123,9 @@ def plot_part_absorption_absorbance(
     sample_ids = pd.Index(total.index.get_level_values('station')).drop_duplicates()
 
     for sample_id in sample_ids:
-        _, axis = plt.subplots(figsize=(3, 2), dpi=300,
+        # Capture and close the exact Figure handle after displaying this
+        # station, avoiding static type ambiguity and leaked plot resources.
+        figure, axis = plt.subplots(figsize=(3, 2), dpi=300,
                                constrained_layout=True)
 
         total.xs(sample_id, level='station').transpose().plot(
@@ -135,4 +140,4 @@ def plot_part_absorption_absorbance(
         axis.grid(which='both', color='black', lw=.5)
         sns.despine()
         plt.show()
-        plt.close(axis.figure)
+        plt.close(figure)

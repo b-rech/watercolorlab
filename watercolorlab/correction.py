@@ -62,10 +62,26 @@ class BreakMethods:
 
         plt = self._get_pyplot(inline)
 
+        # Validate the interpolation geometry before unpacking or applying it
+        # to spectra. Explicit type and finiteness checks prevent booleans,
+        # malformed sequences, and infinities from causing ambiguous offsets.
+        if not isinstance(break_width, (tuple, list, np.ndarray)):
+            raise TypeError('break_width must contain two numeric values')
+        if len(break_width) != 2:
+            raise ValueError('break_width must contain exactly two values')
         upper_width, lower_width = break_width
+        if (isinstance(upper_width, (bool, np.bool_))
+                or isinstance(lower_width, (bool, np.bool_))
+                or not isinstance(upper_width, (int, float, np.number))
+                or not isinstance(lower_width, (int, float, np.number))
+                or not np.isfinite(upper_width)
+                or not np.isfinite(lower_width)):
+            raise ValueError('break_width values must be finite numbers')
         if upper_width < 0 or lower_width < 0:
             raise ValueError('break_width values must not be negative')
-        if edge_width < 0:
+        if (isinstance(edge_width, (bool, np.bool_))
+                or not isinstance(edge_width, (int, np.integer))
+                or edge_width < 0):
             raise ValueError('edge_width must not be negative')
 
         break_labels = {

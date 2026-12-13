@@ -114,6 +114,28 @@ class CDOMProcessor:
                 'pathlength must be a finite number greater than zero'
             )
 
+        # CDOM processing needs unambiguous row classification metadata.
+        # Reject missing masks early because blank/sample selection uses these
+        # Series as positional selectors and silently misaligned masks could
+        # produce scientifically misleading absorption values.
+        missing_metadata = {
+            name for name in ('id', 'is_blank', 'is_sample')
+            if not hasattr(self.spectra, name)
+        }
+        if missing_metadata:
+            raise ValueError(
+                'CDOM processing requires metadata columns: '
+                f'{sorted(missing_metadata)}.'
+            )
+        for name in ('is_blank', 'is_sample'):
+            values = getattr(self.spectra, name)
+            if not isinstance(values, pd.Series):
+                raise TypeError(f'Metadata "{name}" must be a pandas Series.')
+            if not pd.api.types.is_bool_dtype(values.dtype):
+                raise TypeError(f'Metadata "{name}" must contain boolean values.')
+            if values.isna().any():
+                raise ValueError(f'Metadata "{name}" cannot contain missing values.')
+
         # A new absorption computation invalidates results and metadata from
         # previous CDOM processing modes.
         for attribute in (
@@ -151,7 +173,28 @@ class CDOMProcessor:
             if blank.empty:
                 raise ValueError('The provided blank DataFrame is empty.')
             blank = blank.copy()
-            blank.columns = blank.columns.map(int)
+            # Normalize caller-provided wavelength labels exactly like the
+            # shared Spectra container. Accepting only finite integer values
+            # prevents accidental truncation and makes duplicate labels explicit.
+            try:
+                numeric_columns = np.asarray(
+                    [float(column) for column in blank.columns],
+                    dtype=float,
+                )
+                if (not np.isfinite(numeric_columns).all()
+                        or not np.equal(
+                            numeric_columns,
+                            numeric_columns.astype(int),
+                        ).all()):
+                    raise ValueError
+                blank.columns = pd.Index(
+                    numeric_columns.astype(int),
+                    dtype='int64',
+                )
+            except (TypeError, ValueError, OverflowError) as error:
+                raise ValueError(
+                    'The blank wavelength columns must be unique integers.'
+                ) from error
             if blank.columns.has_duplicates:
                 raise ValueError(
                     'The blank data contain duplicate wavelength columns.'
@@ -343,7 +386,27 @@ class CDOMProcessor:
         if wl_range is None:
             wli, wlf = self.wls.min(), self.wls.max()
         elif isinstance(wl_range, (list, tuple, np.ndarray)):
-            wli, wlf = map(int, wl_range)
+            if len(wl_range) != 2:
+                raise ValueError(
+                    'wl_range must contain exactly two wavelength values.'
+                )
+            # Do not use an implicit int cast here: 350.5 must not be silently
+            # converted to 350 and accepted as a fitting bound.
+            lower, upper = wl_range
+            if (isinstance(lower, (bool, np.bool_))
+                    or isinstance(upper, (bool, np.bool_))
+                    or not isinstance(lower, (int, float, np.number))
+                    or not isinstance(upper, (int, float, np.number))
+                    or not np.isfinite(lower)
+                    or not np.isfinite(upper)):
+                raise ValueError(
+                    'The wavelength interval values must be finite numbers.'
+                )
+            wli, wlf = int(lower), int(upper)
+            if wli != lower or wlf != upper:
+                raise ValueError(
+                    'The wavelength interval values must be integers.'
+                )
             if wli > wlf:
                 raise ValueError(
                     'The wavelength interval must satisfy wli <= wlf.'

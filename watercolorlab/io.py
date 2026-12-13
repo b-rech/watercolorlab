@@ -263,7 +263,12 @@ def read_files(path,
         for file_path in path.iterdir():
 
             # Skip .csv files
-            if file_path.suffix.lower() == '.csv':
+            # Ignore directories and instrument files that do not belong to
+            # the WPI text-file branch; this prevents Path objects and CSV
+            # exports from being passed to read_table.
+            # Drawell text tables must be regular files; CSV and directory
+            # entries are not valid inputs to this instrument parser.
+            if not file_path.is_file() or file_path.suffix.lower() == '.csv':
                 continue
 
             # Open file
@@ -294,7 +299,9 @@ def read_files(path,
         for file_path in path.iterdir():
 
             # Skip files not in TXT format
-            if file_path.suffix.lower() != '.txt':
+            # Filter both file type and path type because iterating a directory
+            # may return subdirectories that have a misleading .txt suffix.
+            if not file_path.is_file() or file_path.suffix.lower() != '.txt':
                 continue
 
             # Open and store
@@ -326,6 +333,10 @@ def read_files(path,
         for file_path in path.iterdir():
 
             # Open file
+            # PerkinElmer files are CSV files only. Skipping directories and
+            # unrelated extensions prevents parser errors for export artifacts.
+            if not file_path.is_file() or file_path.suffix.lower() != '.csv':
+                continue
             raw = pd.read_csv(filepath_or_buffer=file_path,
                               sep=';',
                               decimal=decimal,
@@ -355,7 +366,7 @@ def read_files(path,
         for file_path in path.iterdir():
 
             # Skip .csv files
-            if file_path.suffix.lower() == '.csv':
+            if not file_path.is_file() or file_path.suffix.lower() == '.csv':
                 continue
 
             # Open file
@@ -382,16 +393,27 @@ def read_files(path,
         print('Warning: there are NaNs in the data')
 
     # Parse names
-    try:
-        parsed = curves.index.map(lambda x: parse(format_string, x).named)
-    except Exception as exc:
-        raise ValueError(
-            '\nCould not parse metadata. Check "format_string" '
-            'and the consistency of the naming convention'
-        ) from exc
+    # Parse every curve name into a structured metadata row and fail
+    # immediately for a missing match instead of dereferencing a None result.
+    # This preserves the original filename as context in the error message.
+    parsed_rows = []
+    for curve_name in curves.index:
+        try:
+            parsed = parse(format_string, curve_name)
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise ValueError(
+                '\nCould not parse metadata. Check "format_string" '
+                'and the consistency of the naming convention'
+            ) from exc
+        if parsed is None or parsed.named is None:
+            raise ValueError(
+                f'Could not parse filename metadata for {curve_name!r}. '
+                'Check "format_string" and the naming convention.'
+            )
+        parsed_rows.append(parsed.named)
 
     # Create dataframe with metadata
-    meta = pd.DataFrame(parsed.tolist(), index=curves.index)
+    meta = pd.DataFrame(parsed_rows, index=curves.index)
 
     missing_fields = {'pattern', 'id'} - set(meta.columns)
     if missing_fields:

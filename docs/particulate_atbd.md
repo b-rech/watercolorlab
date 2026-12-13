@@ -8,45 +8,42 @@
 
 ## Particulate absorption processor
 
+This document was generated using AI and **reviewed by the author** (work in progress).
+
 **Module:** `watercolorlab.particulate`
 **Processor:** `ParticulateProcessor.compute_absorption`
 **Version context:** WatercolorLab 1.0
-**Purpose:** Document the mathematical operations implemented by the
-particulate absorption processor. This document describes the current code
-behavior; it is not a substitute for comparison with an external protocol.
+**Purpose:** Document the mathematical operations implemented by the particulate absorption processor. This document describes the current code behavior; it is not a substitute for comparison with an external protocol.
+
+**Implementation convention:** The input-processing stage converts `type_measurement='tr'` data to optical-depth units. For `type_measurement='od'`, the raw values are already treated as optical-depth values and are not passed through a $-\log_{10}(X)$ conversion.
 
 ## 1. Scope and processing concept
 
-The processor retrieves particulate absorption from paired transmittance and
-reflectance measurements of total and depigmented samples. For each sample ID,
-the required measurements are:
+The processor retrieves particulate absorption from paired transmittance and reflectance measurements of total and depigmented samples, following Tassan & Ferrarri (1995). For each sample ID, the required measurements are:
 
-- total transmittance;
-- depigmented transmittance;
-- total reflectance;
-- depigmented reflectance.
+- Total transmittance;
+- Depigmented transmittance;
+- Total reflectance;
+- Depigmented reflectance.
 
-Blank curves are selected either from the dataset or supplied explicitly.
-The processor then:
+Blank curves are selected either from the dataset or supplied explicitly. The processor then:
 
-1. converts input measurements to decimal transmittance/reflectance;
-2. aligns the four sample curves by sample ID;
-3. computes or loads blank curves;
-4. applies blank-boundary and pigmentation-reference corrections;
-5. normalizes curves by their corresponding blanks;
-6. optionally applies the empirical tau correction;
-7. computes particulate absorbance;
-8. converts absorbance to optical density;
-9. applies the filter geometry normalization;
-10. calculates total, depigmented, and phytoplankton-associated absorption.
+1. Normalizes instrument input to optical-depth values;
+2. Aligns the four sample curves by sample ID;
+3. Computes or loads blank curves;
+4. Applies blank-boundary and pigmentation-reference corrections;
+5. Normalizes curves by their corresponding blanks;
+6. Optionally applies the empirical $\tau$ correction;
+7. Computes particulate absorptance;
+8. Converts absorptance to particulate optical density;
+9. Applies the filter geometry normalization;
+10. Calculates total, detritus, and phytoplankton-associated absorption.
 
 All calculations are wavelength-dependent unless otherwise stated.
 
 ## 2. Required input structure
 
-The input is a `Spectra` object, normally constructed from
-`watercolorlab.io.read_files`. Particulate processing requires these metadata
-fields:
+The input is a `Spectra` object, normally constructed from `watercolorlab.io.read_files`. Particulate processing requires these metadata fields:
 
 | Field       | Meaning                                                              |
 | ----------- | -------------------------------------------------------------------- |
@@ -56,78 +53,69 @@ fields:
 | `is_blank`  | Identifies blank measurements                                        |
 | `is_total`  | Identifies total-pigment measurements                                |
 
-`is_total` is created by `read_files` when `depig_pattern` is supplied.
-Measurements where the depigmentation pattern is present are treated as
-depigmented (`is_total == False`).
+`is_total` is created by `read_files` when `depig_pattern` is supplied. Measurements where the depigmentation pattern is present are treated as depigmented (`is_total == False`).
 
-Wavelength columns are expected to be numeric nanometer labels. The processor
-supports a selected inclusive interval `wl_range` and requires `wl_offset`
-within that interval.
+Wavelength columns are expected to be numeric nanometer labels. The processor supports a selected inclusive interval `wl_range` and requires `wl_offset` within that interval.
 
 ## 3. Input representation
 
-### 3.1 Absorbance input
+### 3.1 Optical-depth input
 
-For `type_measurement="absorbance"`, each raw value $A_\mathrm{raw}$ is
-converted to decimal transmittance or reflectance:
+For `type_measurement='od'`, each raw value $D_\mathrm{raw}$ is treated directly as optical depth:
 
 $$
-X_\mathrm{raw}(\lambda) = 10^{-A_\mathrm{raw}(\lambda)}
+OD_\mathrm{raw}(\lambda) = OD_\mathrm{instrument}(\lambda).
 $$
 
-where $X$ denotes either transmittance $T$ or reflectance $R$.
+The processor does not convert this mode from decimal transmittance or reflectance. The raw value uses the same representation as the corresponding blank curves and the subsequent blank subtraction.
 
 ### 3.2 Decimal T/R input
 
-For `type_measurement="tr"`, the input is assumed to already be expressed as
-decimal transmittance/reflectance.
-
-When `percentual=True`, the input values are converted from percentages:
+For `type_measurement='tr'`, the input is assumed to already be expressed as decimal transmittance/reflectance or as its percentage representation. When `percentual=True`, the input values are converted from percentages:
 
 $$
 X_\mathrm{decimal}(\lambda)
   = \frac{X_\mathrm{percent}(\lambda)}{100}
 $$
 
-Percentage scaling is valid only for `type_measurement="tr"`.
+Percentage scaling is valid only for `type_measurement='tr'`.
 
-Normalized transmittance and reflectance values are not capped at one. Ratios
-above one are retained in the optical-depth and particulate-absorbance
-calculations, including when a sample measurement is above its blank.
-Non-positive and non-finite normalized values remain invalid.
+The decimal T/R values are then converted to optical depth:
+
+$$
+OD_\mathrm{raw}(\lambda) = -\log_{10}[X_\mathrm{decimal}(\lambda)].
+$$
+
+Zero, negative, infinite, or otherwise invalid T/R values are therefore rejected through the subsequent finite-value and positive-ratio checks.
+
+Normalized T/R values are not capped at one. Ratios above one are retained in the optical-depth and particulate-absorptance calculations, including when a sample measurement is above its blank. Non-positive and non-finite normalized values remain invalid.
 
 ## 4. Measurement classification and ID alignment
 
-The processor resolves the transmittance pattern from `trans_pattern` and
-discovers the single other mode as the reflectance pattern. Mode matching is
-case-insensitive, while ambiguous mode definitions are rejected.
+The processor resolves the transmittance pattern from `trans_pattern` and discovers the single other mode as the reflectance pattern. Mode matching is case-insensitive, while ambiguous mode definitions are rejected.
 
 The four sample tables are formed using the masks:
 
 $$
 \begin{aligned}
-T_\mathrm{tot}^\mathrm{raw} &=
+OD_\mathrm{T,tot}^\mathrm{raw} &=
   \{\text{sample},\ \text{transmittance},\ \text{total}\}\\
-R_\mathrm{tot}^\mathrm{raw} &=
+OD_\mathrm{R,tot}^\mathrm{raw} &=
   \{\text{sample},\ \text{reflectance},\ \text{total}\}\\
-T_\mathrm{dep}^\mathrm{raw} &=
+OD_\mathrm{T,dep}^\mathrm{raw} &=
   \{\text{sample},\ \text{transmittance},\ \text{depigmented}\}\\
-R_\mathrm{dep}^\mathrm{raw} &=
+OD_\mathrm{R,dep}^\mathrm{raw} &=
   \{\text{sample},\ \text{reflectance},\ \text{depigmented}\}
 \end{aligned}
 $$
 
-The original file keys are replaced by the parsed `id` values. Each of the
-four tables must contain exactly the same ordered set of IDs, with one curve
-per ID. This prevents row-order differences between files from pairing
-measurements incorrectly.
+The original file keys are replaced by the parsed `id` values. Each of the four tables must contain exactly the same ordered set of IDs, with one curve per ID. This prevents row-order differences between files from incorrectly pairing measurements.
 
 ## 5. Blank curves
 
 ### 5.1 Dataset blanks
 
-With `split_total_depig_blank=True`, four blank curves are calculated as
-arithmetic means over the corresponding blank class:
+With `split_total_depig_blank=True`, four blank curves are calculated as arithmetic means over the corresponding blank class:
 
 $$
 \begin{aligned}
@@ -157,15 +145,37 @@ curves are rejected.
 ### 5.2 Custom blanks
 
 `custom_blanks` supplies one transmittance row and one reflectance row.
-Custom blanks may be provided in absorbance or T/R representation matching
-`type_measurement`. Absorbance custom blanks are converted using:
+Custom blanks must use the representation selected by `type_measurement`.
+
+For `type_measurement="od"`, custom blanks are already assumed to be
+optical-depth values. They are retained directly:
 
 $$
-B_X(\lambda) = 10^{-A_{B,X}(\lambda)}
+B_X^{D}(\lambda) = D_{B,X}(\lambda).
 $$
+
+For `type_measurement="tr"`, custom T/R values are converted to the same
+optical-density representation as sample measurements:
+
+$$
+B_X^{D}(\lambda)
+  = -\log_{10}\left(\frac{X_B(\lambda)}{100}\right)
+$$
+
+for percentage input, or:
+
+$$
+B_X^{D}(\lambda) = -\log_{10}(X_B(\lambda))
+$$
+
+for decimal T/R input.
 
 Custom blank wavelengths are normalized to integer nanometers and reordered to
 the selected processing wavelengths.
+
+Custom blanks require `split_total_depig_blank=False`. They replace the
+four sample-dependent blank references with one transmittance blank and one
+reflectance blank, reused for total and depigmented calculations.
 
 ## 6. Blank-boundary correction
 
@@ -174,14 +184,23 @@ the selected processing wavelengths.
 that is not selected, its corrected total curve is the raw total curve. The
 reference-wavelength alignment of depigmented curves still applies.
 
-The total transmittance curve is shifted downward when it exceeds its
-transmittance blank. For sample $i$, the offset is:
+After the input conversion, $T_\mathrm{tot}^\mathrm{raw}$ and
+$R_\mathrm{tot}^\mathrm{raw}$ in this section denote optical-depth values,
+while $B_{T,\mathrm{tot}}$ and
+$B_{R,\mathrm{tot}}$ denote blank values in the same representation.
+
+The implementation calculates a positive maximum excess over the corresponding
+blank independently at every sample and wavelength grid:
 
 $$
 \Delta_{T,i}^{B}
-  = \max_{\lambda}
-    \left( T_{i,\mathrm{tot}}^\mathrm{raw}(\lambda)
-           - B_{T,\mathrm{tot}}(\lambda) \right)_+
+  = \left(
+      \max_{\lambda}
+      \left[
+        T_{i,\mathrm{tot}}^\mathrm{raw}(\lambda)
+        - B_{T,\mathrm{tot}}(\lambda)
+      \right]
+    \right)_+
 $$
 
 where:
@@ -202,9 +221,13 @@ The same operation is applied independently to total reflectance:
 
 $$
 \Delta_{R,i}^{B}
-  = \max_{\lambda}
-    \left( R_{i,\mathrm{tot}}^\mathrm{raw}(\lambda)
-           - B_{R,\mathrm{tot}}(\lambda) \right)_+
+  = \left(
+      \max_{\lambda}
+      \left[
+        R_{i,\mathrm{tot}}^\mathrm{raw}(\lambda)
+        - B_{R,\mathrm{tot}}(\lambda)
+      \right]
+    \right)_+
 $$
 
 $$
@@ -324,7 +347,7 @@ $$
 The calculation is performed independently for total and depigmented
 transmittance. When `use_tau=False`, $\tau=1$.
 
-## 10. Particulate absorbance
+## 10. Particulate absorptance
 
 For total material, the implemented particulate T/R relationship is:
 
@@ -358,7 +381,8 @@ A_{p,\mathrm{dep}}(\lambda)
 }
 $$
 
-Finite negative values are clipped to zero. This accommodates small
+Here $A_p$ denotes particulate absorptance, not optical depth. Finite negative
+values are clipped to zero. This accommodates small
 measurement discrepancies, including cases where a depigmented curve is
 slightly above its blank. A warning is emitted when clipping occurs.
 Non-finite values and values greater than or equal to one are rejected before
@@ -366,7 +390,7 @@ optical-density conversion.
 
 ## 11. Optical density
 
-Particulate absorbance is converted to optical density:
+Particulate absorptance is converted to particulate optical density:
 
 $$
 \mathrm{OD}_{p}(\lambda)
@@ -432,19 +456,23 @@ Rows are indexed by sample ID and columns by wavelength.
 The processor rejects:
 
 - missing required metadata;
+- non-boolean `is_sample`, `is_blank`, or `is_total` masks;
+- missing `rmode` values;
 - malformed, reversed, or empty wavelength ranges;
 - non-finite raw sample measurements;
 - missing or non-finite blank curves;
 - incomplete or duplicated sample-ID pairings;
-- invalid custom-blank mode labels or duplicate wavelengths;
+- invalid custom-blank mode labels, duplicate wavelengths, or
+  non-finite custom-blank measurements;
+- custom blanks combined with `split_total_depig_blank=True`;
 - non-positive or non-finite normalized T/R values;
-- non-finite particulate absorbance;
-- particulate absorbance $\geq 1$;
+- non-finite particulate absorptance;
+- particulate absorptance $\geq 1$;
 - non-finite or non-positive volume and diameter values;
 - duplicate geometry-table sample IDs;
 - missing wavelength 750 when tau correction is enabled.
 
-Finite negative particulate absorbance is not treated as a fatal error. It is
+Finite negative particulate absorptance is not treated as a fatal error. It is
 clipped to zero with a warning because small negative values can result from
 measurement uncertainty around a blank-equivalent depigmented curve.
 
@@ -459,6 +487,6 @@ measurement uncertainty around a blank-equivalent depigmented curve.
 | Pigmentation reference correction          | `compute_absorption`, `wl_offset` corrections        |
 | Blank normalization                        | `compute_absorption`, `Tt`, `Td`, `Rt`, `Rd`         |
 | Tau correction                             | `compute_absorption`, `use_tau` branch               |
-| Particulate absorbance                     | `compute_absorption`, T/R relationship               |
+| Particulate absorptance                    | `compute_absorption`, T/R relationship               |
 | Optical density and geometry normalization | `compute_absorption`, final conversion               |
 | Final products                             | `part_abs_total`, `part_abs_depig`, `part_abs_phyto` |

@@ -15,6 +15,7 @@ spectra.particulate.compute_absorption(), spectra.consistency.check()
 
 # %% Dependencies
 
+import numpy as np
 import pandas as pd
 
 from .cdom import CDOMProcessor
@@ -58,11 +59,35 @@ class Spectra:
         """
         # Keep an independent table and normalize wavelength column names.
         self.raw_data = data.copy()
-        wavelength_columns = self.raw_data.filter(regex=r'\d').columns
-        wavelength_values = pd.Index(
-            wavelength_columns.map(float).map(int),
-            dtype='int64',
-        )
+        # Scan every column label, but recognize a wavelength only when the
+        # complete label can be converted to a finite integer number. This
+        # avoids the previous regex-based behavior, which incorrectly treated
+        # metadata such as "campaign_1" as a spectral column.
+        wavelength_columns = []
+        for column in self.raw_data.columns:
+            try:
+                wavelength = float(column)
+            except (TypeError, ValueError):
+                continue
+            if not np.isfinite(wavelength) or not wavelength.is_integer():
+                continue
+            wavelength_columns.append(column)
+
+        if not wavelength_columns:
+            raise ValueError(
+                'The data must contain at least one numeric integer '
+                'wavelength column.'
+            )
+
+        normalized_wavelengths = [
+            int(float(column)) for column in wavelength_columns
+        ]
+        if len(set(normalized_wavelengths)) != len(normalized_wavelengths):
+            raise ValueError(
+                'Wavelength columns contain duplicate integer values.'
+            )
+
+        wavelength_values = pd.Index(normalized_wavelengths, dtype='int64')
         self.raw_data.rename(
             columns=dict(zip(wavelength_columns, wavelength_values)),
             inplace=True,
