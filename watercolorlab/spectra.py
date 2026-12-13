@@ -41,8 +41,8 @@ class Spectra:
     blank_salinity: pd.DataFrame | None
     npc_offset: pd.Series | None
     suspicious: list | None
-    absorbance_total: pd.DataFrame | None
-    absorbance_depig: pd.DataFrame | None
+    absorptance_total: pd.DataFrame | None
+    absorptance_depig: pd.DataFrame | None
     part_abs_total: pd.DataFrame | None
     part_abs_depig: pd.DataFrame | None
     part_abs_phyto: pd.DataFrame | None
@@ -81,8 +81,8 @@ class Spectra:
         self.blank_salinity = None
         self.npc_offset = None
         self.suspicious = None
-        self.absorbance_total = None
-        self.absorbance_depig = None
+        self.absorptance_total = None
+        self.absorptance_depig = None
         self.part_abs_total = None
         self.part_abs_depig = None
         self.part_abs_phyto = None

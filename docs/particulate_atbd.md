@@ -91,12 +91,10 @@ $$
 
 Percentage scaling is valid only for `type_measurement="tr"`.
 
-For depigmented curves, a normalized value slightly greater than one can
-occur when the depigmented measurement is effectively equal to, but marginally
-above, its blank because of measurement uncertainty. Such depigmented
-transmittance and reflectance values are set to one before the optical-depth
-and particulate-absorbance calculations. Non-positive values and values above
-one in total curves remain validation errors.
+Normalized transmittance and reflectance values are not capped at one. Ratios
+above one are retained in the optical-depth and particulate-absorbance
+calculations, including when a sample measurement is above its blank.
+Non-positive and non-finite normalized values remain invalid.
 
 ## 4. Measurement classification and ID alignment
 
@@ -217,9 +215,11 @@ $$
 
 ## 7. Depigmented-to-total reference correction
 
-At the configured reference wavelength $\lambda_o$ (`wl_offset`), the
+At the configured reference wavelength or wavelength range (`wl_offset`), the
 depigmented curves are shifted so that they equal their corresponding corrected
-total curves.
+total curves. When `wl_offset` is an integer, alignment uses that wavelength.
+When it is a `(lower, upper)` pair, alignment uses the mean difference over the
+inclusive wavelength range.
 
 For transmittance:
 
@@ -227,6 +227,18 @@ $$
 \Delta_{T,i}^{P}
   = T_{i,\mathrm{dep}}^\mathrm{raw}(\lambda_o)
     - T_{i,\mathrm{tot}}^{c}(\lambda_o)
+$$
+
+For a range, $\lambda_o$ denotes the mean over the inclusive interval:
+
+$$
+\Delta_{T,i}^{P}
+  = \operatorname{mean}_{\lambda \in [\lambda_{\mathrm{lo}},
+    \lambda_{\mathrm{hi}}]}
+    \left(
+      T_{i,\mathrm{dep}}^\mathrm{raw}(\lambda)
+      - T_{i,\mathrm{tot}}^{c}(\lambda)
+    \right).
 $$
 
 $$
@@ -270,11 +282,11 @@ R_{i,\mathrm{dep}}(\lambda)
 \end{aligned}
 $$
 
-The implementation requires each normalized curve to be finite and satisfy:
+The implementation requires each normalized curve to be finite and positive:
 
 $$
-0 < T(\lambda) \leq 1,\qquad
-0 < R(\lambda) \leq 1
+T(\lambda) > 0,\qquad
+R(\lambda) > 0
 $$
 
 ## 9. $\tau$ correction
@@ -407,8 +419,8 @@ $$
 
 The resulting DataFrames are stored on the shared `Spectra` object as:
 
-- `absorbance_total`;
-- `absorbance_depig`;
+- `absorptance_total`;
+- `absorptance_depig`;
 - `part_abs_total`;
 - `part_abs_depig`;
 - `part_abs_phyto`.
@@ -425,7 +437,7 @@ The processor rejects:
 - missing or non-finite blank curves;
 - incomplete or duplicated sample-ID pairings;
 - invalid custom-blank mode labels or duplicate wavelengths;
-- normalized T/R values outside $0 < X \leq 1$;
+- non-positive or non-finite normalized T/R values;
 - non-finite particulate absorbance;
 - particulate absorbance $\geq 1$;
 - non-finite or non-positive volume and diameter values;
