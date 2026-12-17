@@ -70,7 +70,8 @@ class ParticulateProcessor:
             Either a ``(volume, diameter)`` pair shared by every sample or an
             indexed table with ``volume`` and ``diameter`` columns. Values are
             interpreted in cubic metres and metres, respectively, and must be
-            finite and strictly positive.
+            finite and strictly positive. For an indexed table, numeric sample
+            IDs are normalized to remove leading zeroes before matching.
         percentual : bool, optional
             If ``True``, divide input transmittance and reflectance values by
             100 before processing. It is invalid for optical depth input.
@@ -757,10 +758,52 @@ class ParticulateProcessor:
             if vol_diameter.index.has_duplicates:
                 raise ValueError(
                     'vol_diameter must have unique sample IDs in its index.')
+            if vol_diameter.index.isna().any():
+                raise ValueError(
+                    'vol_diameter sample IDs cannot be missing.')
 
-            # Align geometry to the calculated spectra by ID rather than row
-            # position; this also exposes any sample lacking dimensions.
-            dimensions = vol_diameter.reindex(od_total.index)
+            def normalize_sample_id(sample_id):
+                """Canonicalize numeric IDs while preserving text IDs."""
+                if isinstance(sample_id, (int, np.integer)) and not isinstance(
+                        sample_id, (bool, np.bool_)):
+                    return str(int(sample_id))
+                if isinstance(sample_id, (float, np.floating)) and np.isfinite(
+                        sample_id) and float(sample_id).is_integer():
+                    return str(int(sample_id))
+
+                sample_id = str(sample_id)
+                if (sample_id.isdecimal()
+                        or (sample_id[:1] in ('+', '-')
+                            and sample_id[1:].isdecimal())):
+                    return str(int(sample_id))
+                return sample_id
+
+            # Filename IDs can be zero-padded strings (for example, '090')
+            # while metadata stores the same ID as integer 90. Normalize both
+            # indexes, rejecting collisions rather than pairing ambiguous rows.
+            sample_ids = pd.Index(
+                [normalize_sample_id(sample_id) for sample_id in od_total.index],
+                name=od_total.index.name,
+            )
+            geometry_ids = pd.Index(
+                [normalize_sample_id(sample_id)
+                 for sample_id in vol_diameter.index],
+                name=vol_diameter.index.name,
+            )
+            if sample_ids.has_duplicates:
+                raise ValueError(
+                    'Sample IDs must remain unique after numeric '
+                    'normalization for geometry matching.')
+            if geometry_ids.has_duplicates:
+                raise ValueError(
+                    'vol_diameter sample IDs must remain unique after numeric '
+                    'normalization.')
+
+            # Align geometry to the calculated spectra by normalized ID rather
+            # than row position; this exposes samples lacking dimensions.
+            dimensions = vol_diameter.copy()
+            dimensions.index = geometry_ids
+            dimensions = dimensions.reindex(sample_ids)
             if dimensions[['volume', 'diameter']].isna().any().any():
                 raise ValueError(
                     'vol_diameter must have volume and diameter values for '

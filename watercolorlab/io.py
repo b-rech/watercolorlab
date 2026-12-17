@@ -8,7 +8,7 @@ Python: 3.11+
 
 Dependencies: numpy, olefile, pandas, parse
 
-Public API: read_files, read_spc_files
+Public API: read_files, read_spc_files, read_asc_spectrum, read_asc_files
 '''
 
 # %% Dependencies
@@ -40,7 +40,7 @@ _SPC_Y_STREAM = (
 )
 
 
-def read_spc_files(path, output_path=None):
+def read_spc_files(path):
     '''
     Read Shimadzu SPC files stored in OLE compound documents.
 
@@ -49,9 +49,6 @@ def read_spc_files(path, output_path=None):
     path : str or pathlib.Path
         Directory containing ``.spc`` files. Files are read in sorted
         case-insensitive filename order.
-
-    output_path : str or pathlib.Path, optional
-        If provided, save the returned table as a tab-separated text file.
 
     Returns
     -------
@@ -62,7 +59,7 @@ def read_spc_files(path, output_path=None):
     Raises
     ------
     FileNotFoundError
-        If ``path`` or ``output_path``'s parent does not exist.
+        If ``path`` does not exist.
     NotADirectoryError
         If ``path`` is not a directory.
     ValueError
@@ -150,14 +147,131 @@ def read_spc_files(path, output_path=None):
     data.update(curves)
     result = pd.DataFrame(data)
 
-    if output_path is not None:
-        # Export only when requested; reading remains free of file side effects.
-        output_path = Path(output_path)
-        if not output_path.parent.exists():
-            raise FileNotFoundError(
-                f'Output directory does not exist: {output_path.parent}'
+    return result
+
+
+def read_asc_spectrum(path):
+    '''
+    Read wavelength and absorbance data following an ASC file's ``#DATA`` marker.
+
+    Parameters
+    ----------
+    path : str or pathlib.Path
+        Path to an ASC file containing tab-separated wavelength and absorbance
+        columns after a line containing ``#DATA``.
+
+    Returns
+    -------
+    pandas.Series
+        Absorbance values indexed by wavelength.
+
+    Raises
+    ------
+    ValueError
+        If the file does not contain a ``#DATA`` marker.
+    '''
+
+    # Accept both strings and Path objects, matching the other readers here.
+    path = Path(path)
+    with path.open() as file:
+        # The header contains instrument metadata; only rows after #DATA are
+        # measurement values, with wavelength and absorbance separated by tabs.
+        for line in file:
+            if line.strip() == '#DATA':
+                break
+        else:
+            raise ValueError(f'No #DATA marker found in {path}')
+
+        # Read directly from the current file position so header text is not
+        # mistaken for spectral data.
+        spectrum = pd.read_csv(
+            file,
+            sep='\t',
+            header=None,
+            names=['wavelength', 'absorbance'],
+        )
+        return spectrum.set_index('wavelength')['absorbance']
+
+
+def read_asc_files(path):
+    '''
+    Read ASC files and combine their spectra into one wavelength table.
+
+    Parameters
+    ----------
+    path : str or pathlib.Path
+        Directory containing ``.asc`` files. Files are read in sorted
+        case-insensitive filename order.
+
+    Returns
+    -------
+    pandas.DataFrame
+        A table with increasing ``Wavelength`` values as its first column and
+        one column per ASC file, named from the file stem.
+
+    Raises
+    ------
+    FileNotFoundError
+        If ``path`` does not exist.
+    NotADirectoryError
+        If ``path`` is not a directory.
+    ValueError
+        If no ASC files are found, an ASC file lacks its data marker, file
+        stems are duplicated, or files do not use the same wavelength grid.
+    '''
+
+    # Validate the input directory before looking for measurement files.
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(f'Path does not exist: {path}')
+    if not path.is_dir():
+        raise NotADirectoryError(f'Expected a directory, got: {path}')
+
+    # Discover only ASC files and sort them for reproducible column ordering.
+    files = sorted(
+        (file_path for file_path in path.iterdir()
+         if file_path.is_file() and file_path.suffix.lower() == '.asc'),
+        key=lambda file_path: file_path.name.casefold(),
+    )
+    if not files:
+        raise ValueError(f'No .asc files were found in {path}')
+
+    # File stems become column names, so duplicate stems would be ambiguous.
+    names = [file_path.stem for file_path in files]
+    if len(names) != len(set(names)):
+        raise ValueError(
+            'ASC filenames must have unique stems to create DataFrame columns'
+        )
+
+    # Parse every file and ensure the curves can share one wavelength column.
+    curves = {}
+    wavelengths = None
+
+    for file_path in files:
+        spectrum = read_asc_spectrum(file_path)
+
+        # Match SPC output ordering while keeping each wavelength paired with
+        # its absorbance value.
+        spectrum = spectrum.sort_index()
+        x = spectrum.index.to_numpy()
+        y = spectrum.to_numpy()
+        if x.size == 0:
+            raise ValueError(f'No spectral data found in {file_path}')
+
+        # All files must share one grid so their curves can form one table.
+        if wavelengths is None:
+            wavelengths = x
+        elif not np.array_equal(wavelengths, x):
+            raise ValueError(
+                f'Wavelength grid in {file_path} differs from the first file'
             )
-        result.to_csv(output_path, index=False, sep='\t', decimal='.')
+
+        curves[file_path.stem] = y
+
+    # Put the common wavelength column before the individual spectra.
+    data = {'Wavelength': wavelengths}
+    data.update(curves)
+    result = pd.DataFrame(data)
 
     return result
 
@@ -183,6 +297,9 @@ def read_files(path,
     instrument : str
         Instrument that generated the files. Supported values are ``'wpi'``,
         ``'perkinelmer'``, ``'shimadzu'``, and ``'drawell'``.
+        Alternatively, ``'parquet'`` can be used to read standardized Parquet files
+        generated from .asc or .spc files using ``watercolorlab.read_asc_files`` or
+        ``watercolorlab.read_spc_files``.
 
     format_string : str
         ``parse``-compatible template used to extract metadata from each file
@@ -243,12 +360,29 @@ def read_files(path,
     if not path.is_dir():
         raise NotADirectoryError(f'Expected a directory, got: {path}')
 
-    supported_instruments = {'wpi', 'shimadzu', 'perkinelmer', 'drawell'}
+    supported_instruments = {'wpi', 'shimadzu', 'perkinelmer', 'drawell', 'parquet'}
     if instrument not in supported_instruments:
         raise ValueError(
             'Unsupported instrument. Supported values are: '
             f'{sorted(supported_instruments)}'
         )
+
+    # -------------------------------------------------------------------------
+    # Specific processing when data is in standardized parquet format
+    # -------------------------------------------------------------------------
+
+    if instrument == 'parquet':
+
+        # Create dict to receive curves
+        curve_dict = {}
+
+        # Iterate over files
+        for file_path in path.iterdir():
+
+            # Open file
+            if not file_path.is_file() or file_path.suffix.lower() != '.parquet':
+                continue
+            curves = pd.read_parquet(file_path)
 
     # -------------------------------------------------------------------------
     # Specific processing of WPI data

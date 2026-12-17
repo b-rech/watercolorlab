@@ -133,6 +133,61 @@ class AuditTests(unittest.TestCase):
         self.assertFalse(spectra.part_abs_total.isna().any().any())
         self.assertFalse(spectra.part_abs_depig.isna().any().any())
 
+    def test_particulate_matches_zero_padded_sample_ids_to_numeric_geometry_ids(self):
+        """A filename ID such as '090' should match metadata ID 90."""
+        data = pd.DataFrame(
+            {
+                'id': ['090', '090', '090', '090'],
+                'rmode': ['T', 'R', 'T', 'R'],
+                'is_blank': [False, False, False, False],
+                'is_sample': [True, True, True, True],
+                'is_total': [True, True, False, False],
+                '400': [0.10, 0.08, 0.08, 0.07],
+                '500': [0.08, 0.06, 0.06, 0.05],
+                '750': [0.04, 0.03, 0.03, 0.02],
+                '800': [0.03, 0.02, 0.02, 0.01],
+            }
+        )
+        spectra = wcl.Spectra(data)
+        geometry = pd.DataFrame(
+            {'volume': [0.001], 'diameter': [0.047]},
+            index=pd.Index([90], name='id'),
+        )
+        custom_blanks = pd.DataFrame(
+            {
+                '400': [0.10, 0.08],
+                '500': [0.08, 0.06],
+                '750': [0.04, 0.03],
+                '800': [0.03, 0.02],
+            },
+            index=['T', 'R'],
+        )
+
+        spectra.particulate.compute_absorption(
+            vol_diameter=geometry,
+            type_measurement='od',
+            wl_offset=800,
+            custom_blanks=custom_blanks,
+        )
+
+        self.assertEqual(spectra.part_abs_total.index.tolist(), ['090'])
+        self.assertFalse(spectra.part_abs_total.isna().any().any())
+
+        ambiguous_geometry = pd.DataFrame(
+            {
+                'volume': [0.001, 0.002],
+                'diameter': [0.047, 0.047],
+            },
+            index=pd.Index([90, '090'], name='id'),
+        )
+        with self.assertRaisesRegex(ValueError, 'remain unique'):
+            wcl.Spectra(data).particulate.compute_absorption(
+                vol_diameter=ambiguous_geometry,
+                type_measurement='od',
+                wl_offset=800,
+                custom_blanks=custom_blanks,
+            )
+
 
 if __name__ == '__main__':
     unittest.main()
